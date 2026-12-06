@@ -417,7 +417,7 @@
     }
   </style>
 </head>
-<body>
+<body data-geo-access="public-source-20261206">
   <div class="layout">
     <div id="nav-placeholder"></div>
 
@@ -548,7 +548,7 @@
                     <th style="width: 10%;">来源类型</th>
                     <th style="width: 10%;">归因方式</th>
                     <th style="width: 8%;">置信度</th>
-                    <th style="width: 20%;">证据</th>
+                    <th style="width: 20%;">证据权限</th>
                     <th style="width: 10%;">时间</th>
                     <th style="width: 8%;">操作</th>
                   </tr>
@@ -593,7 +593,18 @@
   </div>
 
   <script>
-    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+      auth: { storageKey: 'morning-share-geo-auth-v1', storage: window.sessionStorage, flowType: 'implicit' }
+    });
+    let privateDetailRevision = 0;
+    sb.auth.onAuthStateChange(event => {
+      if (event === 'SIGNED_OUT') {
+        privateDetailRevision += 1;
+        closeDetailModal();
+        $('detailResponse').textContent = '';
+        $('detailSources').textContent = '';
+      }
+    });
 
     let sourceRows = [];
     let filteredRows = [];
@@ -716,20 +727,20 @@
       toast('正在刷新数据...');
 
       const [sourcesRes, runsRes, questionsRes] = await Promise.all([
-        sb.from(SUPABASE_GEO_RUN_SOURCES_TABLE).select('*').order('created_at', { ascending: false }).limit(2000),
-        sb.from(SUPABASE_GEO_RUNS_TABLE).select('*').order('run_time', { ascending: false }).limit(1000),
-        sb.from(SUPABASE_GEO_QUESTIONS_TABLE).select('*').limit(1000)
+        sb.from(SUPABASE_GEO_RUN_SOURCES_TABLE).select('id,run_id,question_id,public_provider,model_name,source_name,source_domain,source_type,attribution_type,confidence_score,rank_no,created_at').order('created_at', { ascending: false }).limit(2000),
+        sb.from(SUPABASE_GEO_RUNS_TABLE).select('id,question_id,public_provider,model_name,run_time').order('run_time', { ascending: false }).limit(1000),
+        sb.from(SUPABASE_GEO_QUESTIONS_TABLE).select('id,question').limit(1000)
       ]);
 
       if (sourcesRes.error) throw sourcesRes.error;
       if (runsRes.error) throw runsRes.error;
       if (questionsRes.error) throw questionsRes.error;
 
-      sourceRows = sourcesRes.data || [];
+      sourceRows = (sourcesRes.data || []).map(row => ({ ...row, provider: row.public_provider }));
 
       runMap = {};
       for (const row of (runsRes.data || [])) {
-        runMap[row.id] = row;
+        runMap[row.id] = { ...row, provider: row.public_provider };
       }
 
       questionMap = {};
@@ -1149,7 +1160,7 @@
             <td>${formatConfidence(row.confidence_score)}</td>
             <td>
               <div class="source-subtext" style="font-size:13px; color:${isSynthesized ? '#a8b8d3' : '#dbe7f5'};">
-                ${escapeHtml(row.evidence_text || '-')}
+                授权后可在详情查看
               </div>
             </td>
             <td>${formatDateTime(row.created_at)}</td>
@@ -1177,6 +1188,7 @@
     }
 
     async function showDetail(runId) {
+      const revision = ++privateDetailRevision;
       try {
         const run = runMap[runId];
         if (!run) {
@@ -1185,6 +1197,13 @@
         }
 
         const question = questionMap[run.question_id];
+        let privateDetails = null;
+        const { data: authData } = await sb.auth.getSession();
+        if (authData?.session) {
+          const result = await sb.rpc('geo_editor_details', { p_question_id: run.question_id });
+          if (!result.error) privateDetails = result.data;
+        }
+        if (revision !== privateDetailRevision) return;
 
         const relatedSources = sortRowsForDisplay(
           sourceRows.filter(x => String(x.run_id) === String(runId))
@@ -1204,7 +1223,7 @@
           run.model_name || '-',
           formatDateTime(run.run_time)
         ].join(' / ');
-        $('detailResponse').textContent = run.raw_response || '';
+        $('detailResponse').textContent = privateDetails?.runs?.[run.id] || '原始回答仅授权账号可见（请从 GEO 监测页登录）。';
 
         if (!relatedSources.length) {
           $('detailSources').innerHTML =
@@ -1229,7 +1248,7 @@
                 </div>
                 ${item.source_domain ? `<div class="source-subtext">域名：${escapeHtml(item.source_domain)}</div>` : ''}
                 <div class="source-subtext" style="margin-top:6px; color:${isSynthesized ? '#a8b8d3' : '#dbe7f5'};">
-                  证据：${escapeHtml(item.evidence_text || '-')}
+                  证据：${escapeHtml(privateDetails?.sources?.[item.id] || '仅授权账号可见或暂无记录')}
                 </div>
               </div>
             `;
@@ -1244,6 +1263,7 @@
     }
 
     function closeDetailModal() {
+      privateDetailRevision += 1;
       $('detailModal').classList.remove('show');
     }
 
