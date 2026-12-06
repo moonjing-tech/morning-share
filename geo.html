@@ -620,7 +620,7 @@ tbody tr:last-child td {
 }
 </style>
 </head>
-<body>
+<body data-geo-access="public-reader-20261206">
 
 <div class="layout">
   <div id="nav-placeholder"></div>
@@ -628,6 +628,14 @@ tbody tr:last-child td {
   <div class="main">
     <div class="header">
       <h1>🌐 GEO 监测</h1>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span id="geoLoginState" role="status">访客 · 只读</span>
+        <form id="geoSignIn" style="display:flex;gap:8px;flex-wrap:wrap">
+          <input class="search-input" type="email" id="geoEmail" autocomplete="email" required aria-label="受邀邮箱" placeholder="受邀邮箱" />
+          <button class="btn btn-outline" type="submit">发送登录链接</button>
+        </form>
+        <button class="btn btn-outline" id="geoSignOut" hidden>退出登录</button>
+      </div>
     </div>
 
     <div class="content">
@@ -649,10 +657,10 @@ tbody tr:last-child td {
         <select id="filterIntent">
           <option value="">全部意图</option>
         </select>
-        <button class="btn btn-primary" id="btnAddQuestion">➕ 新增问题</button>
-        <button class="btn btn-outline" id="btnRunSelected">▶️ 运行选中</button>
-        <button class="btn btn-warning" id="btnBatchRun">⚡ 批量运行</button>
-        <button class="btn btn-outline btn-sm" id="btnSetApiKey">⚙️ 接口配置</button>
+        <button class="btn btn-primary" id="btnAddQuestion" disabled>➕ 新增问题</button>
+        <button class="btn btn-outline" id="btnRunSelected" disabled>▶️ 运行选中</button>
+        <button class="btn btn-warning" id="btnBatchRun" disabled>⚡ 批量运行</button>
+        <button class="btn btn-outline btn-sm" id="btnSetApiKey" disabled>⚙️ 接口配置</button>
       </div>
 
       <!-- 批量进度 -->
@@ -670,7 +678,7 @@ tbody tr:last-child td {
         <table>
           <thead>
             <tr>
-              <th style="width:36px"><input type="checkbox" id="selectAll" /></th>
+              <th style="width:36px"><input type="checkbox" id="selectAll" disabled /></th>
               <th>问题</th>
               <th>赛道</th>
               <th>意图</th>
@@ -771,7 +779,7 @@ tbody tr:last-child td {
       </div>
       <div class="form-group">
         <label for="apiBaseUrlInput">接口基础地址</label>
-        <input id="apiBaseUrlInput" type="url" placeholder="https://llm.htffund.com/v1" />
+        <input id="apiBaseUrlInput" type="url" placeholder="https://your-provider.example/v1" />
       </div>
       <div class="form-group">
         <label for="apiModelInput">模型名称</label>
@@ -804,7 +812,81 @@ tbody tr:last-child td {
 'use strict';
 
 // ========== 初始化 Supabase ==========
-const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
+  auth: { storageKey: 'morning-share-geo-auth-v1', storage: window.sessionStorage, flowType: 'implicit' }
+});
+const PUBLIC_RUNS = 'id,question_id,public_provider,model_name,is_mentioned,is_first_mentioned,is_top_recommended,confidence_score,run_status,run_time';
+const PUBLIC_SOURCES = 'id,run_id,source_name,source_type,attribution_type,confidence_score,rank_no';
+let canWrite = false;
+let authRevision = 0;
+let detailRevision = 0;
+const writerButtons = ['btnAddQuestion', 'btnRunSelected', 'btnBatchRun', 'btnSetApiKey', 'selectAll'];
+
+function setEditor(value) {
+  canWrite = value === true;
+  writerButtons.forEach(id => { document.getElementById(id).disabled = !canWrite; });
+  if (!canWrite) {
+    detailRevision++;
+    databaseProviders = [];
+    allProviders = [];
+    sourceMatchRules = [];
+    ['questionModal', 'apiKeyModal', 'detailModal'].forEach(id => closeModal(id));
+    $('#detailBody').textContent = '';
+    $('#apiKeyInput').value = '';
+  }
+}
+
+function requireEditor() {
+  if (canWrite) return true;
+  alert('此操作仅对已获授权的登录账号开放。');
+  return false;
+}
+
+async function syncAccess(session) {
+  const revision = ++authRevision;
+  setEditor(false);
+  $('#geoSignIn').hidden = !!session;
+  $('#geoSignIn').style.display = session ? 'none' : 'flex';
+  $('#geoSignOut').hidden = !session;
+  let state = session ? '已登录 · 只读' : '访客 · 只读';
+  if (session) {
+    try {
+      const allowed = await sb.rpc('geo_can_write');
+      if (!allowed.error && allowed.data === true) {
+        const setup = await sb.rpc('geo_editor_setup');
+        if (revision !== authRevision) return;
+        if (!setup.error && setup.data) {
+          databaseProviders = setup.data.providers || [];
+          sourceMatchRules = buildSourceMatchRules(setup.data.sources || []);
+          allProviders = getConfiguredProviders(databaseProviders);
+          setEditor(true);
+          state = '已登录 · 可编辑';
+        }
+      }
+    } catch (_) { /* fail closed */ }
+  }
+  if (revision !== authRevision) return;
+  $('#geoLoginState').textContent = state;
+  await loadData();
+}
+
+async function requestGeoLink(event) {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button');
+  button.disabled = true;
+  try {
+    const redirect = new URL(location.pathname, location.origin);
+    const { error } = await sb.auth.signInWithOtp({
+      email: $('#geoEmail').value.trim(),
+      options: { shouldCreateUser: false, emailRedirectTo: redirect.toString() }
+    });
+    $('#geoLoginState').textContent = error
+      ? '未能发送链接，请确认账号已受邀，或稍后重试'
+      : '请打开邮箱里的登录链接';
+  } catch (_) {
+    $('#geoLoginState').textContent = '登录服务暂不可用，请稍后重试';
+  } finally { button.disabled = false; }
+}
 const GEO_API_KEY_STORAGE = (window.LS_KEYS && window.LS_KEYS.geoApiKey) || 'geo_ark_api_key';
 
 // ========== 全局状态 ==========
@@ -830,7 +912,7 @@ const $$ = (sel) => document.querySelectorAll(sel);
 // ========== 接口配置（不同服务的密钥隔离保存） ==========
 const GEO_API_MODE_STORAGE = 'geo_api_mode_v1';
 const GEO_CUSTOM_API_STORAGE = 'geo_custom_api_v1';
-const GEO_CUSTOM_DEFAULTS = { base_url: 'https://llm.htffund.com/v1', model_name: 'deepseek-chat', key: '' };
+const GEO_CUSTOM_DEFAULTS = { base_url: '', model_name: 'deepseek-chat', key: '' };
 
 function getApiMode() {
   return localStorage.getItem(GEO_API_MODE_STORAGE) === 'custom' ? 'custom' : 'ark';
@@ -868,7 +950,11 @@ function customProvider(config) {
 }
 
 function getConfiguredProviders(providers) {
-  return getApiMode() === 'custom' ? [customProvider(getCustomApiConfig())] : providers;
+  if (getApiMode() !== 'custom') return providers;
+  const config = getCustomApiConfig();
+  if (!config.base_url || !config.model_name) return [];
+  try { return [customProvider(config)]; }
+  catch (_) { return []; }
 }
 
 function readApiForm() {
@@ -919,6 +1005,7 @@ async function requestChatCompletion(provider, messages, apiKey) {
 }
 
 async function testApiConnection() {
+  if (!requireEditor()) return;
   const status = $('#apiTestStatus');
   const button = $('#apiTestConnection');
   let form;
@@ -935,36 +1022,14 @@ async function testApiConnection() {
 }
 
 // ========== 来源字典加载 ==========
-async function buildSourceMatchRules() {
-  try {
-    const { data, error } = await sb
-      .from(window.SUPABASE_GEO_SOURCE_DICT_TABLE || 'geo_source_dict')
-      .select('*')
-      .eq('enabled', true)
-      .order('priority', { ascending: true });
-
-    if (error) {
-      console.warn('加载来源字典失败:', error);
-      return;
-    }
-
-    sourceMatchRules = (data || []).map(item => {
-      const aliases = Array.isArray(item.aliases) ? item.aliases : [];
-      const rawKeywords = [item.source_name, item.source_domain, ...aliases];
-      const keywords = rawKeywords
-        .filter(Boolean)
-        .map(k => String(k).toLowerCase().trim())
-        .filter(k => k.length >= 2);
-      return {
-        source_name: item.source_name,
-        source_domain: item.source_domain || '',
-        source_type: item.source_type || '未知',
-        keywords: [...new Set(keywords)]
-      };
-    });
-  } catch (err) {
-    console.warn('构建来源规则失败:', err);
-  }
+function buildSourceMatchRules(data) {
+  return data.map(item => {
+    const aliases = Array.isArray(item.aliases) ? item.aliases : [];
+    const keywords = [item.source_name, item.source_domain, ...aliases]
+      .filter(Boolean).map(k => String(k).toLowerCase().trim()).filter(k => k.length >= 2);
+    return { source_name: item.source_name, source_domain: item.source_domain || '',
+      source_type: item.source_type || '未知', keywords: [...new Set(keywords)] };
+  });
 }
 
 // ========== 来源提取（规则匹配） ==========
@@ -1349,7 +1414,7 @@ function judgeTTF(rawResponse) {
 // ========== 数据库操作 ==========
 async function insertRunRecord(payload) {
   const table = window.SUPABASE_GEO_RUNS_TABLE || 'geo_runs';
-  const { data, error } = await sb.from(table).insert(payload).select().single();
+  const { data, error } = await sb.from(table).insert(payload).select('id').single();
   if (error) throw error;
   return data;
 }
@@ -1394,7 +1459,7 @@ async function saveQuestion(dataObj) {
   };
 
   if (editId) {
-    const { error } = await sb.from(table).update(payload).eq('id', editId);
+    const { error } = await sb.from(table).update(payload).eq('id', editId).select('id').single();
     if (error) throw error;
   } else {
     const { error } = await sb.from(table).insert(payload);
@@ -1404,6 +1469,7 @@ async function saveQuestion(dataObj) {
 
 // ========== 单题 × 单模型运行 ==========
 async function runOneQuestionWithProvider(questionObj, provider, apiKey) {
+  if (!canWrite) throw new Error('当前账号无写入权限');
   const questionText = questionObj.question || '';
   let rawResponse = '';
   let judge = {
@@ -1462,7 +1528,7 @@ async function runOneQuestionWithProvider(questionObj, provider, apiKey) {
         sourceItems
       );
     } catch (attrErr) {
-      console.warn('来源写入失败:', attrErr);
+      throw new Error('运行记录已保存，但来源未保存: ' + (attrErr.message || attrErr));
     }
   }
 
@@ -1485,22 +1551,20 @@ function formatPriority(p) {
 // ========== 数据加载 ==========
 async function loadData() {
   // 并行加载
-  const [questionsRes, providersRes, latestRes] = await Promise.all([
-    sb.from(window.SUPABASE_GEO_QUESTIONS_TABLE || 'geo_questions').select('*').order('id', { ascending: false }),
-    sb.from(window.SUPABASE_GEO_PROVIDERS_TABLE || 'geo_providers').select('*').eq('enabled', true).order('sort_order', { ascending: true }),
-    sb.from(window.SUPABASE_GEO_PROVIDER_LATEST_VIEW || 'geo_question_provider_latest_runs').select('*').order('question_id', { ascending: false })
+  const [questionsRes, latestRes] = await Promise.all([
+    sb.from(window.SUPABASE_GEO_QUESTIONS_TABLE || 'geo_questions').select('id,question,track,intent,persona,priority,status,created_at').order('id', { ascending: false }),
+    sb.from(window.SUPABASE_GEO_PROVIDER_LATEST_VIEW || 'geo_question_provider_latest_runs').select('question_id,run_id,provider,model_name,is_mentioned,is_first_mentioned,is_top_recommended,confidence_score,run_status,run_time').order('question_id', { ascending: false })
   ]);
 
-  if (questionsRes.error) console.error('加载问题失败:', questionsRes.error);
-  if (providersRes.error) console.error('加载模型配置失败:', providersRes.error);
-  if (latestRes.error) console.error('加载最近运行结果失败:', latestRes.error);
+  if (questionsRes.error || latestRes.error) {
+    $('#geoLoginState').textContent += ' · 数据暂不可用';
+  }
 
   allQuestions = questionsRes.data || [];
-  databaseProviders = providersRes.data || [];
-  allProviders = getConfiguredProviders(databaseProviders);
-  latestRows = (latestRes.data || []).filter(row => allProviders.some(provider =>
-    provider.provider_code === row.provider && provider.model_name === row.model_name
-  ));
+  if (canWrite) allProviders = getConfiguredProviders(databaseProviders);
+  latestRows = (latestRes.data || []).filter(row => row.run_id != null).map(row => ({
+    ...row, provider: String(row.provider || '').startsWith('custom:') ? '自定义接口' : row.provider
+  }));
 
   applyFilters();
   renderStats();
@@ -1571,9 +1635,9 @@ function renderStats() {
       <div class="stat-sub">${mentionedRuns} / ${totalRuns} 次运行</div>
     </div>
     <div class="stat-card yellow">
-      <div class="stat-label">启用模型数</div>
-      <div class="stat-value">${allProviders.length}</div>
-      <div class="stat-sub">${allProviders.map(p => p.provider_code).join(', ') || '—'}</div>
+      <div class="stat-label">有记录的模型数</div>
+      <div class="stat-value">${new Set(latestRows.map(r => JSON.stringify([r.provider, r.model_name]))).size}</div>
+      <div class="stat-sub">按监测记录统计</div>
     </div>
   `;
 }
@@ -1584,7 +1648,7 @@ function renderProviderStats() {
   const grouped = {};
 
   for (const row of valid) {
-    const key = row.provider || 'unknown';
+    const key = JSON.stringify([row.provider, row.model_name]);
     if (!grouped[key]) {
       grouped[key] = {
         provider: row.provider || '',
@@ -1675,8 +1739,7 @@ function renderTable() {
         is_top_recommended: row.is_top_recommended,
         run_status: row.run_status || '',
         run_id: row.run_id,
-        run_time: row.run_time || '',
-        raw_response: row.raw_response || ''
+        run_time: row.run_time || ''
       });
     }
   }
@@ -1707,7 +1770,7 @@ function renderTable() {
 
     return `
     <tr>
-      <td><input type="checkbox" class="row-check" data-qid="${q.id}" /></td>
+      <td><input type="checkbox" class="row-check" ${canWrite ? '' : 'disabled'} data-qid="${q.id}" /></td>
       <td>
         <div style="font-weight:500;color:var(--geo-text-primary);margin-bottom:2px">${escHtml(q.question)}</div>
         ${q.persona ? `<div style="font-size:11px;color:var(--geo-text-muted)">👤 ${escHtml(q.persona)}</div>` : ''}
@@ -1717,7 +1780,8 @@ function renderTable() {
       <td>${formatPriority(q.priority)}</td>
       <td>${runCell}</td>
       <td style="white-space:nowrap">
-        <button class="btn btn-outline btn-sm btn-run-one" data-qid="${q.id}" title="对本题运行所有模型">▶️ 运行</button>
+        ${canWrite ? `<button class="btn btn-outline btn-sm btn-run-one" data-qid="${q.id}">▶️ 运行</button>
+        <button class="btn btn-outline btn-sm btn-edit-one" data-qid="${q.id}">编辑</button>` : ''}
         <button class="btn btn-outline btn-sm btn-view-detail" data-qid="${q.id}">📋 详情</button>
       </td>
     </tr>`;
@@ -1726,6 +1790,9 @@ function renderTable() {
   // 绑定事件
   tbody.querySelectorAll('.btn-run-one').forEach(btn => {
     btn.addEventListener('click', () => runSingleQuestion(parseInt(btn.dataset.qid)));
+  });
+  tbody.querySelectorAll('.btn-edit-one').forEach(btn => {
+    btn.addEventListener('click', () => openQuestionModal(Number(btn.dataset.qid)));
   });
   tbody.querySelectorAll('.btn-view-detail').forEach(btn => {
     btn.addEventListener('click', () => showDetail(parseInt(btn.dataset.qid)));
@@ -1750,6 +1817,7 @@ function renderFilterOptions() {
 
 // ========== 运行单个问题（所有模型） ==========
 async function runSingleQuestion(qid) {
+  if (!requireEditor()) return;
   const apiKey = getApiKey();
   if (!apiKey) {
     alert('请先配置当前接口的 API Key');
@@ -1796,6 +1864,7 @@ async function runSingleQuestion(qid) {
 
 // ========== 批量运行（全部问题 × 全部模型） ==========
 async function batchRunAll() {
+  if (!requireEditor()) return;
   const apiKey = getApiKey();
   if (!apiKey) {
     alert('请先配置当前接口的 API Key');
@@ -1880,6 +1949,7 @@ function updateBatchProgressUI(done, total, questionText, providerText) {
 
 // ========== 运行选中问题 ==========
 async function runSelected() {
+  if (!requireEditor()) return;
   const apiKey = getApiKey();
   if (!apiKey) {
     alert('请先配置当前接口的 API Key');
@@ -1932,16 +2002,27 @@ async function runSelected() {
 
 // ========== 详情弹窗 ==========
 async function showDetail(qid) {
+  const revision = ++detailRevision;
   const qObj = allQuestions.find(q => q.id === qid);
   if (!qObj) return;
 
   // 获取该问题的所有 runs（不只是 latest）
-  const { data: allRuns } = await sb
+  const getHistory = (columns) => sb
     .from(window.SUPABASE_GEO_RUNS_TABLE || 'geo_runs')
-    .select('*')
+    .select(columns)
     .eq('question_id', qid)
     .order('run_time', { ascending: false })
+    .order('id', { ascending: false })
     .limit(50);
+  let history = await getHistory(PUBLIC_RUNS);
+  if (history.error?.code === '42703') {
+    // Read-only compatibility during rollout, never request the old internal provider identifier.
+    history = await getHistory(PUBLIC_RUNS.replace('public_provider,', ''));
+  }
+  const { data: allRuns, error: historyError } = history;
+
+  if (revision !== detailRevision) return;
+  if (historyError) { alert('暂时无法加载运行历史'); return; }
 
   // 获取所有 run_sources
   const runIds = (allRuns || []).map(r => r.id);
@@ -1949,11 +2030,18 @@ async function showDetail(qid) {
   if (runIds.length) {
     const { data: sources } = await sb
       .from(window.SUPABASE_GEO_RUN_SOURCES_TABLE || 'geo_run_sources')
-      .select('*')
+      .select(PUBLIC_SOURCES)
       .in('run_id', runIds)
       .order('rank_no', { ascending: true });
     allSources = sources || [];
   }
+
+  let privateData = null;
+  if (canWrite) {
+    const details = await sb.rpc('geo_editor_details', { p_question_id: qid });
+    if (!details.error) privateData = details.data;
+  }
+  if (revision !== detailRevision) return;
 
   // 按 run_id 分组 sources
   const sourcesByRun = {};
@@ -1988,7 +2076,7 @@ async function showDetail(qid) {
       html += `<div style="margin-bottom:14px;border:1px solid var(--geo-border);border-radius:8px;overflow:hidden">
         <div style="padding:10px 14px;background:rgba(255,255,255,0.02);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
           <div>
-            <span class="badge badge-provider">${escHtml(run.provider || '—')}</span>
+            <span class="badge badge-provider">${escHtml(run.public_provider || '—')}</span>
             <span style="font-size:11px;color:var(--geo-text-muted);margin-left:6px">${escHtml(run.model_name || '')}</span>
           </div>
           <div style="display:flex;align-items:center;gap:8px;font-size:12px">
@@ -2005,7 +2093,7 @@ async function showDetail(qid) {
           <div style="font-size:11px;color:var(--geo-text-muted);margin-bottom:4px">📎 识别来源：</div>
           <div class="source-tags">
             ${runSources.map(s => `
-              <span class="source-tag ${s.attribution_type || 'inferred'}" title="${escHtml(s.evidence_text || '')}">
+              <span class="source-tag ${escHtml(s.attribution_type || 'inferred')}" title="${escHtml(privateData?.sources?.[s.id] || '')}">
                 ${escHtml(s.source_name)}
                 <span style="opacity:0.7">${s.confidence_score ? Math.round(s.confidence_score * 100) + '%' : ''}</span>
               </span>
@@ -2014,7 +2102,7 @@ async function showDetail(qid) {
         </div>` : ''}
 
         <div style="padding:10px 14px;font-size:13px;line-height:1.7;white-space:pre-wrap;word-break:break-word;max-height:360px;overflow-y:auto;color:var(--geo-text-body);border-top:1px solid var(--geo-border)">
-          ${escHtml(run.raw_response || '（空）')}
+          ${escHtml(privateData ? (privateData.runs?.[run.id] || '（空）') : '原始回复仅授权账号可见')}
         </div>
       </div>`;
     }
@@ -2041,6 +2129,7 @@ function closeModal(id) { $('#' + id).classList.remove('active'); }
 
 // ========== 新增/编辑问题 ==========
 function openQuestionModal(editId) {
+  if (!requireEditor()) return;
   if (editId) {
     const q = allQuestions.find(q => q.id === editId);
     if (!q) return;
@@ -2064,6 +2153,7 @@ function openQuestionModal(editId) {
 }
 
 async function saveQuestionHandler() {
+  if (!requireEditor()) return;
   const question = $('#qQuestion').value.trim();
   if (!question) {
     alert('请输入问题内容');
@@ -2091,6 +2181,7 @@ async function saveQuestionHandler() {
 
 // ========== 接口配置弹窗 ==========
 function openApiKeyModal() {
+  if (!requireEditor()) return;
   if (batchState.running) { alert('运行中请等待完成后再修改接口配置'); return; }
   $('#apiModeInput').value = localStorage.getItem(GEO_API_MODE_STORAGE) || 'custom';
   fillApiForm();
@@ -2098,6 +2189,7 @@ function openApiKeyModal() {
 }
 
 async function saveApiKeyHandler() {
+  if (!requireEditor()) return;
   if (batchState.running) return;
   try {
     const form = readApiForm();
@@ -2175,8 +2267,24 @@ function bindEvents() {
 // ========== 初始化 ==========
 async function init() {
   bindEvents();
-  await buildSourceMatchRules();
-  await loadData();
+  $('#geoSignIn').addEventListener('submit', requestGeoLink);
+  $('#geoSignOut').addEventListener('click', async () => {
+    ++authRevision;
+    setEditor(false);
+    renderTable();
+    const { error } = await sb.auth.signOut({ scope: 'local' });
+    if (error) $('#geoLoginState').textContent = '退出未完成，请重试';
+  });
+  sb.auth.onAuthStateChange((event, session) => {
+    if (event === 'SIGNED_OUT') {
+      ++authRevision;
+      setEditor(false);
+      renderTable();
+    }
+    setTimeout(() => { syncAccess(session).catch(() => {
+      $('#geoLoginState').textContent = '暂时无法加载 GEO 监测，请刷新重试';
+    }); }, 0);
+  });
 }
 
 // 启动
@@ -2191,3 +2299,4 @@ if (document.readyState === 'loading') {
 
 </body>
 </html>
+
